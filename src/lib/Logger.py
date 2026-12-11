@@ -1,3 +1,4 @@
+import os
 import sys
 import traceback
 from typing import Any, Literal, cast
@@ -227,6 +228,17 @@ def log(prefix: Literal["info", "debug", "warn", "error"], message: Any, *args: 
         sys.stderr.flush()
 
 
+_TRACE_ARGS_ENABLED = os.environ.get("COVAS_TRACE_ARGS", "").strip().lower() in ("1", "true", "yes")
+_OBSERVE_REPR_MAX = 256
+
+
+def _safe_short_repr(value: Any) -> str:
+    text = repr(value)
+    if len(text) > _OBSERVE_REPR_MAX:
+        return text[:_OBSERVE_REPR_MAX] + "...<truncated>"
+    return text
+
+
 def observe():
     """Observe decorator for tracing function calls with arguments and return values using OpenTelemetry."""
 
@@ -236,6 +248,7 @@ def observe():
             with tracer.start_as_current_span(func.__name__) as span:
                 result = None
                 duration = None
+                failed = False
                 try:
                     start = datetime.datetime.now()
                     result = func(*args, **kwargs)
@@ -244,28 +257,30 @@ def observe():
                     span.set_attribute("duration", duration)
                     return result
                 except Exception as e:
+                    failed = True
                     span.record_exception(e)
                     span.set_status(trace.Status(trace.StatusCode.ERROR, str(e)))
                     raise
                 finally:
-                    logger.debug(
-                        f"Trace for function {func.__name__} completed",
-                        extra={
+                    if logger.isEnabledFor(logging.DEBUG):
+                        extra: dict[str, Any] = {
                             "func_name": func.__name__,
                             "span_id": format(span.get_span_context().span_id, "016x"),
                             "trace_id": format(
                                 span.get_span_context().trace_id, "032x"
                             ),
-                            "arguments": {
-                                **{f"arg{i}": repr(arg) for i, arg in enumerate(args)},
-                                **{k: repr(v) for k, v in kwargs.items()},
-                            },
-                            "return": repr(result)
-                            if "result" in locals()
-                            else "exception",
                             "duration": duration,
-                        },
-                    )
+                        }
+                        if _TRACE_ARGS_ENABLED:
+                            extra["arguments"] = {
+                                **{f"arg{i}": _safe_short_repr(arg) for i, arg in enumerate(args)},
+                                **{k: _safe_short_repr(v) for k, v in kwargs.items()},
+                            }
+                            extra["return"] = "exception" if failed else _safe_short_repr(result)
+                        logger.debug(
+                            f"Trace for function {func.__name__} completed",
+                            extra=extra,
+                        )
 
         return wrapper
 

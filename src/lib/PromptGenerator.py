@@ -2,6 +2,7 @@ from datetime import timedelta, datetime, timezone
 from functools import lru_cache
 from typing import Any, Callable, cast, Dict, Union, List, Optional
 from pathlib import Path
+import os
 import random
 import math
 
@@ -11,6 +12,26 @@ import yaml
 import requests
 import humanize
 import json
+
+_BaseSafeDumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+
+
+class _StatusYamlDumper(_BaseSafeDumper):
+    pass
+
+
+def _status_float_representer(dumper, value):
+    text = '{:.3f}'.format(value)
+    if '.' in text:
+        text = text.rstrip('0').rstrip('.')
+    if '.' not in text or text.endswith('.'):
+        text = text.rstrip('.')
+        return dumper.represent_scalar('tag:yaml.org,2002:int', text)
+    return dumper.represent_scalar('tag:yaml.org,2002:float', text)
+
+
+_StatusYamlDumper.add_representer(float, _status_float_representer)
+_LOG_FULL_PROMPT = os.environ.get("COVAS_LOG_FULL_PROMPT", "").strip().lower() in ("1", "true", "yes")
 
 from .Projections import get_state_dict, ProjectedStates
 from .projections.loadout import VOICE_DAMAGE_THRESHOLD
@@ -3009,6 +3030,13 @@ class PromptGenerator:
     def _load_quest_catalog(self) -> dict[str, dict[str, Any]]:
         quests_path = Path(__file__).resolve().parent.parent / "data" / "quests.yaml"
         try:
+            st = quests_path.stat()
+            sig = (str(quests_path), st.st_mtime_ns, st.st_size)
+        except OSError:
+            return {}
+        if getattr(self, "_quest_catalog_sig", None) == sig:
+            return getattr(self, "_quest_catalog_cache", {})
+        try:
             with quests_path.open("r", encoding="utf-8") as handle:
                 data = yaml.safe_load(handle) or {}
         except Exception:
@@ -3023,6 +3051,8 @@ class PromptGenerator:
             quest_id = quest.get("id")
             if isinstance(quest_id, str):
                 quests[quest_id] = quest
+        self._quest_catalog_sig = sig
+        self._quest_catalog_cache = quests
         return quests
 
     def generate_status_message(self, projected_states: ProjectedStates, search_agent_context: bool = False):
@@ -3660,23 +3690,8 @@ class PromptGenerator:
             except Exception as e:
                 log('error', f"Error executing status generator: {e}", traceback.format_exc())
 
-        def float_representer(dumper, value):
-            text = '{:.3f}'.format(value)
-            if '.' in text:
-                text = text.rstrip('0').rstrip('.')
-            # Check if it's effectively an integer (no decimal part left or was never there)
-            if '.' not in text or text.endswith('.'):
-                text = text.rstrip('.')
-                return dumper.represent_scalar('tag:yaml.org,2002:int', text)
-            return dumper.represent_scalar('tag:yaml.org,2002:float', text)
-
-        class CustomDumper(yaml.SafeDumper):
-            pass
-
-        CustomDumper.add_representer(float, float_representer)
-
         # Format and return the final status message
-        return "\n\n".join(['# '+entry[0]+'\n' + yaml.dump(entry[1], Dumper=CustomDumper, sort_keys=False) for entry in status_entries])
+        return "\n\n".join(['# '+entry[0]+'\n' + yaml.dump(entry[1], Dumper=_StatusYamlDumper, sort_keys=False) for entry in status_entries])
 
     # TODO use events as passed from db, not in mem copy, pending (new not yet reated to), short_term (reacted to but not yet part of summary memory), memories (historc summaries of events)
     @observe()
@@ -3689,6 +3704,7 @@ class PromptGenerator:
 
         # Collect the last 50 conversational pieces
         conversational_pieces: list = list()
+        pending_ids = {id(ev) for ev in pending_events}
         
         # Initialize usage stats
         usage_stats = PromptUsageStats()
@@ -3697,7 +3713,7 @@ class PromptGenerator:
             if len(conversational_pieces) >= 50:
                 break
 
-            is_pending = event in pending_events
+            is_pending = id(event) in pending_ids
             event_time = datetime.fromisoformat(
                 event.content.get('timestamp') if isinstance(event, GameEvent) else event.timestamp)
             if not event_time.tzinfo:
@@ -3766,9 +3782,16 @@ class PromptGenerator:
                 except Exception as e:
                     log('error', f"Error executing prompt event handler for {event}: {e}", traceback.format_exc())
             
-            # If we added a single piece, add its length to history
+            # If we added a single piece, add its length to history without full JSON serialization
             if piece:
-                usage_stats.conversation_chars += len(json.dumps(piece))
+                if isinstance(piece, dict):
+                    content = piece.get("content")
+                    if isinstance(content, str):
+                        usage_stats.conversation_chars += len(content) + 28
+                    else:
+                        usage_stats.conversation_chars += len(json.dumps(piece))
+                else:
+                    usage_stats.conversation_chars += len(json.dumps(piece))
 
         status_msg_content = self.generate_status_message(projected_states)
         usage_stats.status_chars = len(status_msg_content)
@@ -3829,18 +3852,17 @@ class PromptGenerator:
 
         conversational_pieces.reverse()  # Restore the original order
 
-        #log('debug', 'states', json.dumps(projected_states))
         prompt_json = json.dumps(conversational_pieces)
-        log('debug', 'conversation', prompt_json)
+        if _LOG_FULL_PROMPT:
+            log('debug', 'conversation', prompt_json)
         if self.previous_prompt_json:
-            # find first changed character position, debug log the previous and next 30 characters
-            for i in range(min(len(self.previous_prompt_json), len(prompt_json))):
-                if self.previous_prompt_json[i] != prompt_json[i]:
-                    start = max(0, i - 30)
-                    end = min(len(prompt_json), i + 30)
-                    log('debug', 'prompt change', f"Change at position {i}/{len(prompt_json)} ({(i/len(prompt_json) * 100):.2f}%):\nPrevious: {self.previous_prompt_json[start:end]}\nCurrent:  {prompt_json[start:end]}")
-                    usage_stats.reuse_chars = i
-                    break
+            prefix_len = len(os.path.commonprefix((self.previous_prompt_json, prompt_json)))
+            if prefix_len < min(len(self.previous_prompt_json), len(prompt_json)):
+                usage_stats.reuse_chars = prefix_len
+                if _LOG_FULL_PROMPT:
+                    start = max(0, prefix_len - 30)
+                    end = min(len(prompt_json), prefix_len + 30)
+                    log('debug', 'prompt change', f"Change at position {prefix_len}/{len(prompt_json)} ({(prefix_len/len(prompt_json) * 100):.2f}%):\nPrevious: {self.previous_prompt_json[start:end]}\nCurrent:  {prompt_json[start:end]}")
         self.previous_prompt_json = prompt_json
 
         return conversational_pieces, usage_stats

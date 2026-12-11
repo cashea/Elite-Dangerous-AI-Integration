@@ -103,6 +103,10 @@ class CodeEntry:
     version: str
     inserted_at: float
 
+_MODEL_USAGE_INITIALIZED_CONNS: set[tuple[int, str]] = set()
+_MODEL_USAGE_INIT_LOCK = threading.Lock()
+
+
 @final
 class ModelUsageStore():
     def __init__(self, store_name: str = "model_usage"):
@@ -110,6 +114,17 @@ class ModelUsageStore():
         self.table_name = f'{store_name}_v1'
 
         conn = get_connection()
+        init_key = (id(conn), self.table_name)
+        with _MODEL_USAGE_INIT_LOCK:
+            already_init = init_key in _MODEL_USAGE_INITIALIZED_CONNS
+        if not already_init:
+            self._ensure_schema(conn)
+            with _MODEL_USAGE_INIT_LOCK:
+                if len(_MODEL_USAGE_INITIALIZED_CONNS) > 64:
+                    _MODEL_USAGE_INITIALIZED_CONNS.clear()
+                _MODEL_USAGE_INITIALIZED_CONNS.add(init_key)
+
+    def _ensure_schema(self, conn) -> None:
         cursor = conn.cursor()
         cursor.execute(f'''
             CREATE TABLE IF NOT EXISTS {self.table_name} (
@@ -133,10 +148,17 @@ class ModelUsageStore():
     def insert(self, timestamp: str, usage_kind: str, payload: Mapping[str, Any]) -> int:
         conn = get_connection()
         cursor = conn.cursor()
-        cursor.execute(f'''
-            INSERT INTO {self.table_name} (timestamp, usage_kind, payload_json)
-            VALUES (?, ?, ?)
-        ''', (timestamp, usage_kind, json.dumps(dict(payload))))
+        try:
+            cursor.execute(f'''
+                INSERT INTO {self.table_name} (timestamp, usage_kind, payload_json)
+                VALUES (?, ?, ?)
+            ''', (timestamp, usage_kind, json.dumps(dict(payload))))
+        except sqlite3.OperationalError:
+            self._ensure_schema(conn)
+            cursor.execute(f'''
+                INSERT INTO {self.table_name} (timestamp, usage_kind, payload_json)
+                VALUES (?, ?, ?)
+            ''', (timestamp, usage_kind, json.dumps(dict(payload))))
         conn.commit()
         return int(cursor.lastrowid)
 
@@ -886,29 +908,23 @@ class KeyValueStore():
     def set(self, key: str, value: Any) -> None:
         conn = get_connection()
         cursor = conn.cursor()
-        
-        # Check if the key exists
         cursor.execute(f'''
-            SELECT COUNT(*)
-            FROM {self.table_name}
-            WHERE key = ?
-        ''', (key,))
-        row = cursor.fetchone()
-        
-        if row and row[0] > 0:
-            # Key exists, update it
-            cursor.execute(f'''
-                UPDATE {self.table_name}
-                SET value = ?
-                WHERE key = ?
-            ''', (json.dumps(value), key))
-        else:
-            # Key doesn't exist, insert it with a default version
-            cursor.execute(f'''
-                INSERT INTO {self.table_name} (key, version, value)
-                VALUES (?, ?, ?)
-            ''', (key, "1.0", json.dumps(value)))
-        
+            INSERT INTO {self.table_name} (key, version, value)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        ''', (key, "1.0", json.dumps(value)))
+        conn.commit()
+
+    def set_many(self, items: dict[str, Any]) -> None:
+        if not items:
+            return
+        conn = get_connection()
+        cursor = conn.cursor()
+        cursor.executemany(f'''
+            INSERT INTO {self.table_name} (key, version, value)
+            VALUES (?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        ''', [(k, "1.0", json.dumps(v)) for k, v in items.items()])
         conn.commit()
     
     def get(self, key: str, default: Any = None) -> Any:

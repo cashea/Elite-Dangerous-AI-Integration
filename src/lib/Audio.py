@@ -82,26 +82,37 @@ def _close_device(device) -> None:
         _uninit_context(miniaudio, device)
 
 
+_MANAGED_DEVICE_CACHE: dict[tuple[int, type], type] = {}
+
+
 def _open_managed_device(miniaudio, base_cls, **kwargs):
     if not isinstance(base_cls, type):
         return base_cls(**kwargs)
 
-    class _ManagedDevice(base_cls):
-        def __init__(self, **init_kwargs):
-            try:
-                super().__init__(**init_kwargs)
-            except BaseException:
-                self._device = None
-                _uninit_context(miniaudio, self)
-                raise
+    cache_key = (id(miniaudio), base_cls)
+    managed_cls = _MANAGED_DEVICE_CACHE.get(cache_key)
+    if managed_cls is None:
+        class _ManagedDevice(base_cls):
+            def __init__(self, **init_kwargs):
+                try:
+                    super().__init__(**init_kwargs)
+                except BaseException:
+                    self._device = None
+                    _uninit_context(miniaudio, self)
+                    raise
 
-        def close(self) -> None:
-            try:
-                super().close()
-            finally:
-                _uninit_context(miniaudio, self)
+            def close(self) -> None:
+                try:
+                    super().close()
+                finally:
+                    _uninit_context(miniaudio, self)
 
-    return _ManagedDevice(**kwargs)
+        managed_cls = _ManagedDevice
+        if len(_MANAGED_DEVICE_CACHE) > 32:
+            _MANAGED_DEVICE_CACHE.clear()
+        _MANAGED_DEVICE_CACHE[cache_key] = managed_cls
+
+    return managed_cls(**kwargs)
 
 
 @contextmanager
@@ -240,11 +251,10 @@ class PCMInput:
             chunk = yield
             if not chunk:
                 continue
-            raw = memoryview(chunk).tobytes()
             with self._condition:
                 if self._closed:
                     return
-                self._buffer.extend(raw)
+                self._buffer.extend(memoryview(chunk).cast("B"))
                 if len(self._buffer) > self._max_buffer_bytes:
                     excess = len(self._buffer) - self._max_buffer_bytes
                     excess += excess % BYTES_PER_SAMPLE
@@ -290,6 +300,7 @@ class PCMOutput:
         self._buffer = bytearray()
         self._device = None
         self._device_id = None
+        self._resolved_selection = object()
         self._finishing = False
         self._drained = False
         self._stopped = False
@@ -311,7 +322,9 @@ class PCMOutput:
             self._closed = False
             self._drain_frames_remaining = 0
 
-        self._device_id = resolve_device(self.selection, "output")
+        if self._resolved_selection != self.selection:
+            self._device_id = resolve_device(self.selection, "output")
+            self._resolved_selection = self.selection
         buffersize_msec = max(10, round(self.blocksize * 1000 / self.samplerate))
         device = _open_managed_device(
             miniaudio,
@@ -331,12 +344,20 @@ class PCMOutput:
             device.start(callback)
             self._device = device
         except BaseException:
+            self._resolved_selection = object()
             _close_device(device)
             raise
 
     def _on_stop(self) -> None:
         with self._condition:
             self._stopped = True
+            self._resolved_selection = object()
+            self._condition.notify_all()
+
+    def notify_abort(self) -> None:
+        """Wake any thread waiting in write()/flush()/finish() immediately on abort."""
+        with self._condition:
+            self._buffer.clear()
             self._condition.notify_all()
 
     def _playback_callback(self):
@@ -374,7 +395,6 @@ class PCMOutput:
             self._open()
         view = memoryview(pcm)
         offset = 0
-        chunk_limit = self.blocksize * BYTES_PER_SAMPLE
         while offset < len(view):
             if self.interrupted():
                 with self._condition:
@@ -388,15 +408,34 @@ class PCMOutput:
                         self._condition.notify_all()
                         return
                     if self._stopped or (self._device is not None and not getattr(self._device, "running", True)):
+                        self._resolved_selection = object()
                         raise RuntimeError("Audio output device stopped unexpectedly")
                     self._condition.wait(timeout=WAIT_POLL_SECONDS)
                 if self._stopped or (self._device is not None and not getattr(self._device, "running", True)):
+                    self._resolved_selection = object()
                     raise RuntimeError("Audio output device stopped unexpectedly")
                 space = self._max_buffer_bytes - len(self._buffer)
-                take = min(chunk_limit, space, len(view) - offset)
+                take = min(space, len(view) - offset)
                 self._buffer.extend(view[offset:offset + take])
                 offset += take
                 self._condition.notify_all()
+
+    def flush(self) -> None:
+        """Wait for buffered audio to play out while keeping the native playback device open."""
+        if self._device is None or self.interrupted():
+            return
+        with self._condition:
+            while len(self._buffer) >= BYTES_PER_SAMPLE and not self._closed and not self._stopped:
+                if self.interrupted():
+                    self._buffer.clear()
+                    return
+                if self._device is not None and not getattr(self._device, "running", True):
+                    self._resolved_selection = object()
+                    raise RuntimeError("Audio output device stopped unexpectedly")
+                self._condition.wait(timeout=WAIT_POLL_SECONDS)
+            if len(self._buffer) >= BYTES_PER_SAMPLE and not self._closed and not self.interrupted():
+                self._resolved_selection = object()
+                raise RuntimeError("Audio output device stopped unexpectedly")
 
     def finish(self) -> None:
         if self._device is None:

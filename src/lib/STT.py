@@ -1,9 +1,10 @@
+from collections import deque
 import queue
 import threading
 import traceback
 from concurrent.futures import Future
 from time import perf_counter, sleep, time
-from typing import Literal, final
+from typing import Callable, Literal, final
 
 import speech_recognition as sr
 from pysilero_vad import SileroVoiceActivityDetector
@@ -111,6 +112,68 @@ class STT:
 
         self.vad_threshold = 0.2
         self.phrase_end_pause = 1.0
+        self._skip_vad_local = threading.local()
+        self.on_voice_start: Callable[[], None] | None = None
+        self.on_result: Callable[[], None] | None = None
+        self._ptt_preroll_enabled = False
+        self._ptt_preroll_lock = threading.Lock()
+        self._ptt_preroll_frames: deque[bytes] = deque(maxlen=max(2, int(0.12 * self.rate / max(1, self.frames_per_buffer))))
+        self._ptt_active_frames: list[bytes] | None = None
+        self._ptt_stop_event = threading.Event()
+        self._ptt_thread: threading.Thread | None = None
+
+    def _notify_voice_start(self) -> None:
+        cb = self.on_voice_start
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _notify_result(self) -> None:
+        cb = self.on_result
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def enable_ptt_preroll(self) -> None:
+        """Keep the capture stream warm in PTT mode with a ~120ms pre-roll buffer to eliminate device-open clipping."""
+        if self.stt_model is None or self._ptt_preroll_enabled:
+            return
+        self._ptt_preroll_enabled = True
+        self._ptt_stop_event.clear()
+        t = threading.Thread(target=self._ptt_preroll_loop, name="ptt-preroll", daemon=True)
+        self._ptt_thread = t
+        t.start()
+
+    def _ptt_preroll_loop(self) -> None:
+        backoff = 1
+        while self._ptt_preroll_enabled and not self._ptt_stop_event.is_set():
+            source: PCMInput | None = None
+            try:
+                source = self._get_microphone()
+                backoff = 1
+                while self._ptt_preroll_enabled and not self._ptt_stop_event.is_set():
+                    buf = self._read_stream_buffer(source)
+                    if not buf:
+                        break
+                    with self._ptt_preroll_lock:
+                        if self._ptt_active_frames is not None:
+                            self._ptt_active_frames.append(buf)
+                        else:
+                            self._ptt_preroll_frames.append(buf)
+            except Exception as error:
+                log('error', 'PTT pre-roll microphone error', error, traceback.format_exc())
+                sleep(backoff)
+                backoff = min(backoff * 2, 16)
+            finally:
+                if source is not None:
+                    try:
+                        source.close()
+                    except Exception:
+                        pass
 
     def listen_once_start(self):
         log('debug', 'listen_once_start')
@@ -119,11 +182,53 @@ class STT:
         if self.listening:
             return
         self.listening = True
+        self._notify_voice_start()
+        if self._ptt_preroll_enabled:
+            with self._ptt_preroll_lock:
+                self._ptt_active_frames = list(self._ptt_preroll_frames)
+                self._ptt_preroll_frames.clear()
+            self.recording = True
+            self._ptt_start_timestamp = time()
+            return
         threading.Thread(target=self._listen_once_thread, daemon=True).start()
 
     def listen_once_end(self):
         log('debug', 'listen_once_end')
         self.listening = False
+        if self._ptt_preroll_enabled:
+            with self._ptt_preroll_lock:
+                frames = self._ptt_active_frames
+                self._ptt_active_frames = None
+            self.recording = False
+            if frames:
+                timestamp = getattr(self, "_ptt_start_timestamp", time())
+                audio_raw = b''.join(frames)
+                audio_data = sr.AudioData(audio_raw, self.rate, self.sample_width)
+                threading.Thread(
+                    target=self._transcribe_and_enqueue,
+                    args=(audio_data, timestamp, False),
+                    name="ptt-transcribe",
+                    daemon=True,
+                ).start()
+
+    def _transcribe_and_enqueue(
+        self,
+        audio_data: sr.AudioData,
+        timestamp: float,
+        already_vad_checked: bool,
+    ) -> None:
+        try:
+            self._skip_vad_local.skip = already_vad_checked
+            try:
+                text = self._transcribe(audio_data)
+            finally:
+                self._skip_vad_local.skip = False
+            if text:
+                self.resultQueue.put(STTResult(text, audio_data, timestamp))
+                self._notify_result()
+        except Exception as error:
+            log('error', 'Speech recognition error', error, traceback.format_exc())
+            show_chat_message('error', 'Speech recognition error:', error)
 
     def _listen_once_thread(self):
         """
@@ -161,6 +266,7 @@ class STT:
         
         if text:
             self.resultQueue.put(STTResult(text, audio_data, timestamp))
+            self._notify_result()
         
         log('debug', 'listen_once_thread end')
 
@@ -183,11 +289,39 @@ class STT:
                 log('info', 'Attempting to restart speech recognition after failure')
                 backoff *= 2
 
+    def _run_transcription_worker(
+        self,
+        jobs: "queue.SimpleQueue[tuple[sr.AudioData, float, _StreamingUtterance | None, float] | None]",
+    ) -> None:
+        while (job := jobs.get()) is not None:
+            audio_data, timestamp, utterance, frames_duration = job
+            try:
+                if utterance is None:
+                    self._skip_vad_local.skip = True
+                    try:
+                        text = self._transcribe(audio_data)
+                    finally:
+                        self._skip_vad_local.skip = False
+                else:
+                    text = self._finish_streaming_transcription(utterance, frames_duration)
+                if text:
+                    self.resultQueue.put(STTResult(text, audio_data, timestamp))
+                    self._notify_result()
+            except Exception as error:
+                log('error', 'Speech recognition worker error', error, traceback.format_exc())
+
     def _listen_continuous_loop(self):
         source: PCMInput = self._get_microphone()
         model = self.stt_model
         pending_streams: queue.SimpleQueue[_StreamingUtterance | None] | None = None
         utterance: _StreamingUtterance | None = None
+        transcription_jobs: queue.SimpleQueue[tuple[sr.AudioData, float, _StreamingUtterance | None, float] | None] = queue.SimpleQueue()
+        threading.Thread(
+            target=self._run_transcription_worker,
+            args=(transcription_jobs,),
+            name="stt-transcribe",
+            daemon=True,
+        ).start()
         try:
             if isinstance(model, StreamingSTTModel):
                 pending_streams = queue.SimpleQueue()
@@ -200,62 +334,74 @@ class STT:
                 ).start()
 
             timestamp = time()
-            frames = []
-            activity = []
+            frames: list[bytes] = []
+            has_voice = False
+            trailing_silent_chunks = 0
+            keep_pre_chunks = max(1, int(0.1 * self.rate / self.frames_per_buffer))
+            keep_tail_chunks = max(1, int(0.2 * self.rate / self.frames_per_buffer))
+            min_active_chunks = int(0.5 * self.rate / self.frames_per_buffer)
+            end_slice = max(1, int(self.phrase_end_pause * self.rate / self.frames_per_buffer))
+
             while self.listening:
                 buffer = self._read_stream_buffer(source)
                 if self.continuous_listening_paused or self.continuous_listening_paused_for_response:
                     self.recording = False
-                    if pending_streams is not None:
-                        if utterance is not None:
-                            utterance.cancel()
-                            utterance = None
+                    if utterance is not None:
+                        utterance.cancel()
+                        utterance = None
+                    if frames:
                         frames.clear()
-                        activity.clear()
-                        timestamp = time()
+                    has_voice = False
+                    trailing_silent_chunks = 0
+                    timestamp = time()
                     continue
-                if len(buffer) == 0: break  # reached end of the stream
+                if len(buffer) == 0:
+                    break  # reached end of the stream
+
                 frames.append(buffer)
-                frames_duration = len(frames) * self.frames_per_buffer / self.rate
-                activity.append(self.vad(buffer))
+                vad_score = self.vad(buffer)
+                is_voice = vad_score >= self.vad_threshold
+                if is_voice:
+                    has_voice = True
+                    trailing_silent_chunks = 0
+                else:
+                    trailing_silent_chunks += 1
+
                 if utterance is not None:
                     utterance.accept_audio(buffer)
-                elif pending_streams is not None and activity[-1] >= self.vad_threshold:
+                elif pending_streams is not None and is_voice:
                     utterance = _StreamingUtterance()
                     utterance.accept_audio(b"".join(frames))
                     pending_streams.put(utterance)
-                if frames_duration > 0.5:
-                    if all([v < self.vad_threshold for v in activity]):
-                        # no voice detected in the recording so far, so clear the buffer
-                        # and keep only last 0.1 seconds of audio for the next iteration
-                        #log('debug','no voice detected, clearing buffer')
-                        keep = int(0.1 * self.rate / self.frames_per_buffer)
-                        frames = frames[-keep:]
-                        activity = activity[-keep:]
+
+                if len(frames) > min_active_chunks:
+                    if not has_voice:
+                        # no voice detected in the recording so far, keep only last 0.1s pre-roll
+                        frames = frames[-keep_pre_chunks:]
+                        trailing_silent_chunks = len(frames)
                         timestamp = time()
                         continue
                     else:
-                        self.recording = True
-                        # we have voice activity in current recording
-                        # check if there is voice in the last phrase_end_pause seconds
-                        #log('debug','voice detected, checking for pause in the last phrase_end_pause seconds')
-                        end_slice = int(self.phrase_end_pause * self.rate / self.frames_per_buffer)
-                        activity_end_slice = activity[-end_slice:]
-                        if all([v < self.vad_threshold for v in activity_end_slice]):
-                            audio_data = sr.AudioData(b"".join(frames), self.rate, self.sample_width)
-                            if utterance is None:
-                                text = self._transcribe(audio_data)
-                            else:
-                                text = self._finish_streaming_transcription(utterance, frames_duration)
-                                utterance = None
+                        if not self.recording:
+                            self.recording = True
+                            self._notify_voice_start()
+                        if trailing_silent_chunks >= end_slice:
+                            frames_duration = len(frames) * self.frames_per_buffer / self.rate
+                            # Trim excess trailing silence (keep ~200ms margin) for non-streaming STT
+                            trim_count = max(0, trailing_silent_chunks - keep_tail_chunks)
+                            trimmed_frames = frames[:-trim_count] if trim_count > 0 and trim_count < len(frames) else frames
+                            audio_data = sr.AudioData(b"".join(trimmed_frames), self.rate, self.sample_width)
+                            finished_utterance = utterance
+                            utterance = None
                             frames = []
-                            activity = []
-                            if text:
-                                self.resultQueue.put(STTResult(text, audio_data, timestamp))
+                            has_voice = False
+                            trailing_silent_chunks = 0
                             self.recording = False
+                            transcription_jobs.put((audio_data, timestamp, finished_utterance, frames_duration))
         finally:
             if utterance is not None:
                 utterance.cancel()
+            transcription_jobs.put(None)
             if pending_streams is not None:
                 pending_streams.put(None)
             try:
@@ -280,9 +426,10 @@ class STT:
         if audio_length < 0.2:
             log('debug', 'skipping short audio')
             return ''
-        if all([a < self.vad_threshold for a in self.vad.process_chunks(audio_raw)]):
-            log('debug', 'skipping audio without voice')
-            return ''
+        if not getattr(self._skip_vad_local, "skip", False):
+            if all(a < self.vad_threshold for a in self.vad.process_chunks(audio_raw)):
+                log('debug', 'skipping audio without voice')
+                return ''
 
 
         text = None

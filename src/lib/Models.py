@@ -1,8 +1,10 @@
 from abc import ABC, abstractmethod
-from typing import Any, List, Optional, Iterable
+from typing import Any, Callable, List, Optional, Iterable
 import io
 import base64
 import json
+import threading
+from urllib.parse import urlparse
 import speech_recognition as sr
 import soundfile as sf
 import numpy as np
@@ -172,13 +174,26 @@ def _normalize_tool_schema(schema: Any) -> Any:
     return normalized
 
 
+_NORMALIZED_TOOL_CACHE: dict[int, tuple[dict, dict[str, Any]]] = {}
+
+
 def _normalize_tools_for_chat_template(tools: list[dict]) -> list[dict[str, Any]]:
     normalized_tools: list[dict[str, Any]] = []
     for tool in tools:
+        if type(tool) is dict:
+            cached = _NORMALIZED_TOOL_CACHE.get(id(tool))
+            if cached is not None and cached[0] is tool:
+                normalized_tools.append(cached[1])
+                continue
         normalized_tool = _model_dump_compatible(tool)
         if not isinstance(normalized_tool, dict):
             continue
-        normalized_tools.append(_normalize_tool_schema(normalized_tool))
+        result = _normalize_tool_schema(normalized_tool)
+        if type(tool) is dict:
+            if len(_NORMALIZED_TOOL_CACHE) > 256:
+                _NORMALIZED_TOOL_CACHE.clear()
+            _NORMALIZED_TOOL_CACHE[id(tool)] = (tool, result)
+        normalized_tools.append(result)
     return normalized_tools
 
 def _get_reasoning_tokens(usage: Any) -> int | None:
@@ -354,6 +369,114 @@ class OpenAILLMModel(LLMModel):
 
         if response_text is not None:
             usage_metadata.output_chars = len(response_text)
+
+        return (response_text, response_actions, usage_metadata)
+
+    def generate_stream(
+        self,
+        messages: List[dict],
+        tools: Optional[List[dict]] = None,
+        tool_choice: Optional[Any] = None,
+        on_text_delta: Callable[[str], None] | None = None,
+    ) -> tuple[str | None, List[Any] | None, ModelUsageStats]:
+        """Stream chat completion tokens so text can be pipelined to TTS before completion ends."""
+        started_at = time()
+        kwargs: dict[str, Any] = {}
+        request_messages = self._prepare_messages(messages)
+        if self.model_name in ['gpt-5', 'gpt-5-mini', 'gpt-5-nano', 'gpt-5.1']:
+            kwargs["verbosity"] = "low"
+
+        params: dict[str, Any] = {
+            "model": self.model_name,
+            "messages": request_messages,
+            "temperature": self.temperature,
+            "stream": True,
+            "stream_options": {"include_usage": True},
+            **self.extra_body,
+            **kwargs,
+        }
+        if tools:
+            params["tools"] = _normalize_tools_for_chat_template(tools)
+            if tool_choice:
+                params["tool_choice"] = tool_choice
+        if self.reasoning_effort and self.reasoning_effort not in ["disabled", "default", None, ""]:
+            params["reasoning_effort"] = self.reasoning_effort
+        if self.extra_body:
+            params["extra_body"] = self.extra_body
+        if self.extra_headers:
+            params["extra_headers"] = self.extra_headers
+
+        text_parts: list[str] = []
+        tool_call_accum: dict[int, dict[str, Any]] = {}
+        usage_obj = None
+        first_token_ms: float | None = None
+        try:
+            stream = self.client.chat.completions.create(**self._prepare_request_params(params))  # pyright: ignore[reportCallIssue]
+            for chunk in stream:
+                if getattr(chunk, "usage", None):
+                    usage_obj = chunk.usage
+                choices = getattr(chunk, "choices", None)
+                if not choices:
+                    continue
+                delta = getattr(choices[0], "delta", None)
+                if delta is None:
+                    continue
+                delta_tools = getattr(delta, "tool_calls", None)
+                if delta_tools:
+                    for tc in delta_tools:
+                        idx = getattr(tc, "index", 0) or 0
+                        entry = tool_call_accum.setdefault(idx, {"id": "", "name": "", "arguments": []})
+                        if getattr(tc, "id", None):
+                            entry["id"] = tc.id
+                        fn = getattr(tc, "function", None)
+                        if fn is not None:
+                            if getattr(fn, "name", None):
+                                entry["name"] += fn.name
+                            if getattr(fn, "arguments", None):
+                                entry["arguments"].append(fn.arguments)
+                content = getattr(delta, "content", None)
+                if isinstance(content, str) and content:
+                    if first_token_ms is None:
+                        first_token_ms = (time() - started_at) * 1000
+                    text_parts.append(content)
+                    if on_text_delta is not None and not tool_call_accum:
+                        on_text_delta(content)
+        except APIStatusError as e:
+            raise LLMError(f'LLM {e.response.reason_phrase}: {e.message}', e)
+        except Exception as e:
+            raise LLMError(f'LLM Error: {str(e)}', e)
+
+        usage_metadata = ModelUsageStats(
+            provider=self.provider_name,
+            model_name=self.model_name,
+            response_ms=(time() - started_at) * 1000,
+        )
+        if usage_obj is not None:
+            usage_metadata.input_tokens = getattr(usage_obj, "prompt_tokens", None)
+            usage_metadata.output_tokens = getattr(usage_obj, "completion_tokens", None)
+            usage_metadata.total_tokens = getattr(usage_obj, "total_tokens", None)
+            details = getattr(usage_obj, "prompt_tokens_details", None)
+            if details is not None:
+                usage_metadata.cached_tokens = getattr(details, "cached_tokens", 0)
+            usage_metadata.reasoning_tokens = _get_reasoning_tokens(usage_obj)
+
+        response_text = "".join(text_parts) if text_parts else None
+        if response_text is not None:
+            usage_metadata.output_chars = len(response_text)
+
+        response_actions = None
+        if tool_call_accum:
+            response_actions = [
+                ChatCompletionMessageFunctionToolCall(
+                    id=entry["id"] or str(uuid4()),
+                    type="function",
+                    function={
+                        "name": entry["name"],
+                        "arguments": "".join(entry["arguments"]),
+                    },
+                )
+                for _, entry in sorted(tool_call_accum.items())
+            ]
 
         return (response_text, response_actions, usage_metadata)
 
@@ -722,27 +845,30 @@ class OpenAISTTModel(STTModel):
         self.client = OpenAI(base_url=base_url, api_key=api_key)
         self.language = language
         self.prompt = prompt
+        host = (urlparse(base_url).hostname or "").lower()
+        self._is_local_endpoint = host in ("127.0.0.1", "localhost", "::1")
 
     def _prepare_request_params(self, params: dict[str, Any]) -> dict[str, Any]:
         return params
 
     def transcribe(self, audio: sr.AudioData) -> str:
         audio_raw = audio.get_raw_data(convert_rate=16000, convert_width=2)
-        # Convert raw PCM data to numpy array
-        audio_np = np.frombuffer(audio_raw, dtype=np.int16).astype(np.float32) / 32768.0
-        
-        # Create a BytesIO buffer for the Ogg file
-        audio_ogg = io.BytesIO()
-        
-        # Write as Ogg Vorbis
-        sf.write(audio_ogg, audio_np, 16000, format='OGG', subtype='VORBIS')
-        audio_ogg.seek(0)
-        audio_ogg.name = "audio.ogg"  # OpenAI needs a filename
+        duration_s = len(audio_raw) / (16000 * 2)
+        # Skip Ogg Vorbis encode/decode CPU overhead for local servers or short utterances (<6s).
+        if self._is_local_endpoint or duration_s < 6.0:
+            audio_file = io.BytesIO(audio.get_wav_data(convert_rate=16000, convert_width=2))
+            audio_file.name = "audio.wav"
+        else:
+            audio_np = np.frombuffer(audio_raw, dtype=np.int16).astype(np.float32) / 32768.0
+            audio_file = io.BytesIO()
+            sf.write(audio_file, audio_np, 16000, format='OGG', subtype='VORBIS')
+            audio_file.seek(0)
+            audio_file.name = "audio.ogg"
         
         try:
             kwargs: dict[str, Any] = {
                 "model": self.model_name,
-                "file": audio_ogg,
+                "file": audio_file,
                 "language": self.language if self.language else None,
             }
             if self.prompt:
@@ -771,17 +897,7 @@ class OpenAIMultiModalSTTModel(STTModel):
         self.prompt = prompt
 
     def transcribe(self, audio: sr.AudioData) -> str:
-        audio_raw = audio.get_raw_data(convert_rate=16000, convert_width=2)
-        # Convert raw PCM data to numpy array
-        audio_np = np.frombuffer(audio_raw, dtype=np.int16).astype(np.float32) / 32768.0
-        
-        # Create a BytesIO buffer for the Ogg file
-        audio_wav = io.BytesIO()
-        
-        # Write as Ogg Vorbis
-        sf.write(audio_wav, audio_np, 16000, format='WAV', subtype='PCM_16')
-        audio_wav.seek(0)
-        audio_wav.name = "audio.wav"  # OpenAI needs a filename
+        wav_bytes = audio.get_wav_data(convert_rate=16000, convert_width=2)
         
         try:
             response = self.client.chat.completions.create(
@@ -799,7 +915,7 @@ class OpenAIMultiModalSTTModel(STTModel):
                     },{
                         "type": "input_audio",
                         "input_audio": {
-                            "data": base64.b64encode(audio_wav.getvalue()).decode('utf-8'),
+                            "data": base64.b64encode(wav_bytes).decode('utf-8'),
                             "format": "wav"
                         }
                     },{
@@ -855,8 +971,25 @@ class OpenAITTSModel(TTSModel):
         self.client = OpenAI(base_url=base_url, api_key=api_key)
         self.speed = speed
         self.voice_instructions = voice_instructions
+        self._active_lock = threading.Lock()
+        self._active_response: Any = None
+        self._cancelled = False
+
+    def cancel(self) -> None:
+        with self._active_lock:
+            self._cancelled = True
+            resp = self._active_response
+        if resp is not None:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
     def synthesize(self, text: str, voice: str) -> Iterable[bytes]:
+        with self._active_lock:
+            self._cancelled = False
         try:
             kwargs: SpeechCreateParams = {
                 "model": self.model_name,
@@ -869,9 +1002,23 @@ class OpenAITTSModel(TTSModel):
                 kwargs["instructions"] = self.voice_instructions
             
             with self.client.audio.speech.with_streaming_response.create(**kwargs) as response:
-                for chunk in response.iter_bytes(1024):
-                    yield chunk
+                with self._active_lock:
+                    self._active_response = response
+                    already_cancelled = self._cancelled
+                if already_cancelled:
+                    return
+                try:
+                    for chunk in response.iter_bytes(1024):
+                        if self._cancelled:
+                            break
+                        yield chunk
+                finally:
+                    with self._active_lock:
+                        if self._active_response is response:
+                            self._active_response = None
         except APIStatusError as e:
+            if self._cancelled:
+                return
             log("debug", "TTS error request:", e.request.method, e.request.url, e.request.headers, e.request.read().decode('utf-8', errors='replace'))
             log("debug", "TTS error response:", e.response.status_code, e.response.headers, e.response.read().decode('utf-8', errors='replace'))
             
@@ -882,6 +1029,10 @@ class OpenAITTSModel(TTSModel):
                 message = e.message
             
             raise LLMError(f'TTS {e.response.reason_phrase}: {message}', e)
+        except Exception:
+            if self._cancelled:
+                return
+            raise
 
     def synthesize_with_settings(self, text: str, settings: dict[str, Any]) -> Iterable[bytes]:
         previous_instructions = self.voice_instructions

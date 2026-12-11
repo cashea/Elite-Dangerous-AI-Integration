@@ -298,6 +298,12 @@ class EventManager:
         self.short_term_memory.memorize_before(event.processed_at)
         self.long_term_memory.store(model_name, event.content, event.embedding, event.metadata)
         self.incoming.put(event)
+        on_incoming = getattr(self, "_on_incoming", None)
+        if callable(on_incoming):
+            try:
+                on_incoming()
+            except Exception:
+                pass
         
     def get_short_term_memory(self, limit: int = 100) -> list[Event]:
         return self.short_term_memory.get_latest(limit=limit)
@@ -307,8 +313,13 @@ class EventManager:
         return [MemoryEvent(content=mem['content'], metadata=mem['metadata'], embedding=[]) for mem in mems]
 
     def process(self):
+        if self.incoming.empty():
+            return None
         with self._processing_lock:
+            if self.incoming.empty():
+                return None
             projected_states: ProjectedStates | None = None
+            dirty_projections: dict[str, dict[str, Any]] = {}
             while not self.incoming.empty():
                 event = self.incoming.get()
 
@@ -316,7 +327,7 @@ class EventManager:
                 event.processed_at = timestamp
 
                 self.short_term_memory.insert_event(event, event.processed_at, commit=False)
-                projected_events = self.update_projections(event, save_later=True)
+                projected_events = self.update_projections(event, save_later=True, dirty_out=dirty_projections)
 
                 self.pending.append(event)
 
@@ -333,7 +344,8 @@ class EventManager:
                     self.trigger_sideeffects(projected_event, projected_states)
 
             self.short_term_memory.commit()
-            self.save_projections()
+            if dirty_projections:
+                self._persist_projection_batch(dirty_projections)
             self.processed += self.pending
             self.pending = []
 
@@ -360,24 +372,54 @@ class EventManager:
             projected_states[projection.__class__.__name__] = projection.state
         return self.processed, projected_states
 
-    def update_projections(self, event: Event, save_later: bool = False) -> list[ProjectedEvent]:
+    def _persist_projection_batch(self, items: dict[str, dict[str, Any]]) -> None:
+        if not items:
+            return
+        set_many = getattr(self.projection_store, "set_many", None)
+        if callable(set_many):
+            set_many(items)
+        else:
+            for name, payload in items.items():
+                self.projection_store.set(name, payload)
+
+    def update_projections(
+        self,
+        event: Event,
+        save_later: bool = False,
+        dirty_out: dict[str, dict[str, Any]] | None = None,
+    ) -> list[ProjectedEvent]:
         projected_events: list[ProjectedEvent] = []
         for projection in self.projections:
-            evts = self.update_projection(projection, event, save_later=save_later)
+            evts = self.update_projection(projection, event, save_later=save_later, dirty_out=dirty_out)
             projected_events.extend(evts)
         return projected_events
     
-    def update_projection(self, projection: Projection[BaseModel], event: Event, save_later: bool = False) -> list[ProjectedEvent]:
+    def update_projection(
+        self,
+        projection: Projection[BaseModel],
+        event: Event,
+        save_later: bool = False,
+        dirty_out: dict[str, dict[str, Any]] | None = None,
+    ) -> list[ProjectedEvent]:
         projection_name = projection.__class__.__name__
+        last_dumps = getattr(self, "_last_projection_dumps", None)
+        if last_dumps is None:
+            last_dumps = {}
+            self._last_projection_dumps = last_dumps
         try:
             projected_events = projection.process(event)
-            try:
-                cls = type(projection.state)
-                # Re-run validation using the same model class
-                cls.model_validate(projection.state.model_dump())
-            except ValidationError as ve:
-                log('error', 'Validation error in projection state after processing event', event, 'in projection', projection_name, ve)
-                raise ve
+            dumped_state = projection.state.model_dump()
+            prev_dump = last_dumps.get(projection_name)
+            state_changed = prev_dump is None or dumped_state != prev_dump
+            if state_changed:
+                try:
+                    cls = type(projection.state)
+                    # Re-run validation using the same model class when state changed
+                    cls.model_validate(dumped_state)
+                except ValidationError as ve:
+                    log('error', 'Validation error in projection state after processing event', event, 'in projection', projection_name, ve)
+                    raise ve
+                last_dumps[projection_name] = dumped_state
 
             self.check_conditions(projection_name, projection.state)
             if projected_events:
@@ -389,10 +431,16 @@ class EventManager:
             return []
         if event.processed_at and projection.last_processed and event.processed_at < projection.last_processed:
             log('warn', 'Projection', projection_name, 'is running backwards in time!', 'Event:', event.processed_at, 'Projection:', projection.last_processed)
+        prev_last_processed = projection.last_processed
         if event.processed_at > 0:
             projection.last_processed = max(projection.last_processed, event.processed_at)
-        if not save_later:
-            self.projection_store.set(projection_name, {"state": projection.state.model_dump(), "last_processed": projection.last_processed})
+        if state_changed or projected_events or projection.last_processed != prev_last_processed:
+            payload = {"state": dumped_state, "last_processed": projection.last_processed}
+            if save_later:
+                if dirty_out is not None:
+                    dirty_out[projection_name] = payload
+            else:
+                self.projection_store.set(projection_name, payload)
         return projected_events if projected_events else []
 
     def _run_projection_timer(self):
@@ -442,8 +490,14 @@ class EventManager:
                 self.pending = []
 
     def save_projections(self):
-        for projection in self.projections:
-            self.projection_store.set(projection.__class__.__name__, {"state": projection.state.model_dump(), "last_processed": projection.last_processed})
+        items = {
+            projection.__class__.__name__: {
+                "state": projection.state.model_dump(),
+                "last_processed": projection.last_processed,
+            }
+            for projection in self.projections
+        }
+        self._persist_projection_batch(items)
     
     def register_projection(self, projection: Projection, raise_error: bool = True):
         projection_class_name = projection.__class__.__name__

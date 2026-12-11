@@ -116,52 +116,88 @@ class Mp3Stream(miniaudio.StreamableSource):
         self.prebuffer_size = prebuffer_size
         self.initial_timeout = initial_timeout
         self.chunk_timeout = chunk_timeout
+        self._cond = threading.Condition()
         self.buffer = bytearray()
         self._done = False
         self._closed = False
         self._first_chunk = False
+        self._prebuffered = False
         self._last_chunk_time = time()
         threading.Thread(target=self._produce, daemon=True).start()
 
     def _produce(self):
         try:
             for ev in self.gen:
-                if self._closed:
-                    break
+                with self._cond:
+                    if self._closed:
+                        break
                 if isinstance(ev, dict) and ev.get('type') == 'audio':
-                    self.buffer.extend(ev['data'])
-                    self._first_chunk = True
-                    self._last_chunk_time = time()
+                    data = ev['data']
+                    with self._cond:
+                        if self._closed:
+                            break
+                        self.buffer.extend(data)
+                        self._first_chunk = True
+                        self._last_chunk_time = time()
+                        self._cond.notify_all()
         except Exception as e:
-            log('error', 'Mp3Stream producer exception', e, traceback.format_exc())
-            raise e
+            with self._cond:
+                closed = self._closed
+            if not closed:
+                log('error', 'Mp3Stream producer exception', e, traceback.format_exc())
+                raise e
         finally:
-            self._done = True
+            with self._cond:
+                self._done = True
+                self._cond.notify_all()
+            close_gen = getattr(self.gen, 'close', None)
+            if callable(close_gen):
+                try:
+                    close_gen()
+                except Exception:
+                    pass
 
     def close(self):  # type: ignore[override]
-        self._closed = True
+        with self._cond:
+            self._closed = True
+            self.buffer.clear()
+            self._cond.notify_all()
         return super().close()
 
     def read(self, num_bytes: int) -> bytes:
-        if self._closed:
-            return b''
-        out = bytearray()
-        need = max(self.prebuffer_size * 720, num_bytes)
-        while len(out) < need:
-            timeout = self.initial_timeout if not self._first_chunk else self.chunk_timeout
-            if (not self._done) and (time() - self._last_chunk_time > timeout):
-                log('warn', 'TTS Stream timeout (initial)' if not self._first_chunk else 'TTS Stream timeout (gap)')
-                self.close()
-                raise IOError('TTS Stream timeout')
-            if self.buffer:
-                take = min(len(self.buffer), need - len(out))
-                out.extend(self.buffer[:take])
-                del self.buffer[:take]
-            elif self._done:
-                break
+        with self._cond:
+            if self._closed:
+                return b''
+            if not self._prebuffered:
+                need = max(min(self.prebuffer_size, 2) * 720, min(num_bytes, 1440))
             else:
-                sleep(0.01)
-        return bytes(out)
+                need = max(1, num_bytes)
+            while True:
+                if self._closed:
+                    return b''
+                if self._prebuffered and self.buffer:
+                    take = min(len(self.buffer), num_bytes)
+                    out = bytes(self.buffer[:take])
+                    del self.buffer[:take]
+                    return out
+                if len(self.buffer) >= need or (self._done and self.buffer):
+                    self._prebuffered = True
+                    take = min(len(self.buffer), max(need, num_bytes))
+                    out = bytes(self.buffer[:take])
+                    del self.buffer[:take]
+                    return out
+                if self._done:
+                    return b''
+                timeout = self.initial_timeout if not self._first_chunk else self.chunk_timeout
+                elapsed = time() - self._last_chunk_time
+                remaining = timeout - elapsed
+                if remaining <= 0:
+                    log('warn', 'TTS Stream timeout (initial)' if not self._first_chunk else 'TTS Stream timeout (gap)')
+                    self._closed = True
+                    self.buffer.clear()
+                    self._cond.notify_all()
+                    raise IOError('TTS Stream timeout')
+                self._cond.wait(timeout=min(remaining, 0.25))
 
 
 class EdgeTTSModel(TTSModel):
@@ -169,22 +205,44 @@ class EdgeTTSModel(TTSModel):
         super().__init__(model_name, provider_name=provider_name)
         self.speed = speed
         self.prebuffer_size = 4
+        self._stream_lock = threading.Lock()
+        self._active_stream: Mp3Stream | None = None
+
+    def cancel(self) -> None:
+        with self._stream_lock:
+            stream = self._active_stream
+        if stream is not None:
+            try:
+                stream.close()
+            except Exception:
+                pass
 
     def synthesize(self, text: str, voice: str) -> Iterable[bytes]:
         rate = f"+{int((float(self.speed) - 1) * 100)}%" if float(self.speed) > 1 else f"-{int((1 - float(self.speed)) * 100)}%"
         response = edge_tts.Communicate(text, voice=voice, rate=rate)
 
-        pcm_stream = miniaudio.stream_any(
-            source=Mp3Stream(response.stream_sync(), self.prebuffer_size),
-            source_format=miniaudio.FileFormat.MP3,
-            output_format=miniaudio.SampleFormat.SIGNED16,
-            nchannels=1,
-            sample_rate=24000,
-            frames_to_read=1024 // 2
-        )
+        mp3_stream = Mp3Stream(response.stream_sync(), self.prebuffer_size)
+        with self._stream_lock:
+            self._active_stream = mp3_stream
+        try:
+            pcm_stream = miniaudio.stream_any(
+                source=mp3_stream,
+                source_format=miniaudio.FileFormat.MP3,
+                output_format=miniaudio.SampleFormat.SIGNED16,
+                nchannels=1,
+                sample_rate=24000,
+                frames_to_read=1024 // 2
+            )
 
-        for chunk in pcm_stream:
-            yield chunk.tobytes()
+            for chunk in pcm_stream:
+                if mp3_stream._closed:
+                    break
+                yield chunk.tobytes()
+        finally:
+            with self._stream_lock:
+                if self._active_stream is mp3_stream:
+                    self._active_stream = None
+            mp3_stream.close()
 
 
 class EdgeTTSPlugin(PluginBase):

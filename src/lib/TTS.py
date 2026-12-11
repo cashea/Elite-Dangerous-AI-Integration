@@ -38,30 +38,36 @@ from .Models import TTSModel, OpenAITTSModel
 
 class TTSLine:
     def __init__(self) -> None:
-        self._speaking = threading.Event()
-        self._completed = threading.Event()
+        self._cond = threading.Condition()
+        self._speaking_flag = False
+        self._completed_flag = False
 
     def mark_speaking(self) -> None:
-        self._speaking.set()
+        with self._cond:
+            self._speaking_flag = True
+            self._cond.notify_all()
 
     def mark_completed(self) -> None:
-        self._completed.set()
+        with self._cond:
+            self._completed_flag = True
+            self._cond.notify_all()
 
     def is_speaking(self) -> bool:
-        return self._speaking.is_set() and not self._completed.is_set()
+        return self._speaking_flag and not self._completed_flag
 
     def is_completed(self) -> bool:
-        return self._completed.is_set()
+        return self._completed_flag
 
     def wait_for_speaking(self) -> bool:
-        while not self._speaking.is_set():
-            if self._completed.is_set():
-                return False
-            self._speaking.wait(0.1)
-        return True
+        with self._cond:
+            while not self._speaking_flag and not self._completed_flag:
+                self._cond.wait()
+            return self._speaking_flag
 
     def wait_for_completion(self) -> None:
-        self._completed.wait()
+        with self._cond:
+            while not self._completed_flag:
+                self._cond.wait()
 
 
 @dataclass
@@ -126,6 +132,10 @@ class TTS:
         
         self._shutdown = threading.Event()
         self._queue_lock = threading.Lock()
+        self._queue_cond = threading.Condition(self._queue_lock)
+        self._active_stream: PCMOutput | None = None
+        self._on_state_change: Callable[[], None] | None = None
+        self._reverb_ir_cache: dict[tuple[int, float, int], tuple[NDArray[np.float32], NDArray[np.complex128]]] = {}
         self.output_device = output_device
         self.output_volume_multiplier = max(0.0, min(1.5, float(output_volume_multiplier)))
         self.read_queue = queue.Queue()
@@ -221,82 +231,127 @@ class TTS:
             self.output_device,
             interrupted=lambda: self.is_aborted or self._shutdown.is_set(),
         )
-        while not self._shutdown.is_set():
-            with self._queue_lock:
-                if self._shutdown.is_set():
-                    break
-                try:
-                    queued_item = self.read_queue.get_nowait()
-                except queue.Empty:
-                    queued_item = None
-                if queued_item is not None:
+        self._active_stream = stream
+        try:
+            while not self._shutdown.is_set():
+                with self._queue_cond:
+                    while not self._shutdown.is_set():
+                        try:
+                            queued_item = self.read_queue.get_nowait()
+                            break
+                        except queue.Empty:
+                            queued_item = None
+                            self._queue_cond.wait(timeout=0.5)
+                    if self._shutdown.is_set():
+                        break
+                    if queued_item is None:
+                        continue
                     self.is_aborted = False
                     self._is_playing = True
-            if queued_item is None:
-                self._shutdown.wait(0.02)
-                continue
-            item = self._normalize_queue_item(queued_item)
-            item_type = item.get("type")
-            text = item.get("text")
-            context = item.get("context")
-            file_path = item.get("file_path")
-            voice = item.get("voice")
-            voice_settings = item.get("voice_settings")
-            postprocessing = item.get("postprocessing")
-            postprocessing_layers = item.get("postprocessing_layers")
-            on_start = item.get("on_start")
-            on_complete = item.get("on_complete")
-            drop_if = item.get("drop_if")
-            line = item.get("line")
-            if callable(drop_if) and drop_if():
-                if isinstance(line, TTSLine):
-                    line.mark_completed()
-                self._is_playing = False
-                continue
-            requeued = False
-            try:
-                if isinstance(line, TTSLine):
-                    line.mark_speaking()
-                if callable(on_start):
-                    try:
-                        on_start()
-                    except Exception as callback_error:
-                        log('warn', 'TTS on_start callback failed', callback_error)
-                if item_type == "audio_file":
-                    if not isinstance(file_path, str) or not file_path:
-                        continue
-                    self._playback_audio_file(file_path, stream)
-                else:
-                    if not isinstance(text, str) or not text:
-                        continue
-                    self._playback_one(
-                        text,
-                        stream,
-                        context if isinstance(context, str) else "speech",
-                        voice if isinstance(voice, str) else None,
-                        cast(CharacterTTSPostprocessingConfig | None, postprocessing if isinstance(postprocessing, dict) else None),
-                        cast(list[CharacterTTSPostprocessingConfig | None] | None, postprocessing_layers if isinstance(postprocessing_layers, list) else None),
-                        voice_settings_override=voice_settings if isinstance(voice_settings, dict) else None,
-                    )
-                stream.finish()
-            except Exception as e:
-                with self._queue_lock:
-                    if not self.is_aborted and not self._shutdown.is_set():
-                        self.read_queue.put(item)
-                        requeued = True
-                raise e
-            finally:
-                try:
-                    stream.close()
-                finally:
-                    self._is_playing = False
-                    if isinstance(line, TTSLine) and not requeued:
+                item = self._normalize_queue_item(queued_item)
+                item_type = item.get("type")
+                text = item.get("text")
+                context = item.get("context")
+                file_path = item.get("file_path")
+                voice = item.get("voice")
+                voice_settings = item.get("voice_settings")
+                postprocessing = item.get("postprocessing")
+                postprocessing_layers = item.get("postprocessing_layers")
+                on_start = item.get("on_start")
+                on_complete = item.get("on_complete")
+                drop_if = item.get("drop_if")
+                line = item.get("line")
+                if callable(drop_if) and drop_if():
+                    if isinstance(line, TTSLine):
                         line.mark_completed()
-                    if callable(on_complete):
+                    with self._queue_cond:
+                        self._is_playing = False
+                        self._queue_cond.notify_all()
+                    self._notify_state_change()
+                    continue
+                requeued = False
+                keep_open = False
+                try:
+                    if isinstance(line, TTSLine):
+                        line.mark_speaking()
+                    if callable(on_start):
                         try:
-                            on_complete()
+                            on_start()
                         except Exception as callback_error:
-                            log('warn', 'TTS on_complete callback failed', callback_error)
+                            log('warn', 'TTS on_start callback failed', callback_error)
+                    if item_type == "audio_file":
+                        if not isinstance(file_path, str) or not file_path:
+                            continue
+                        self._playback_audio_file(file_path, stream)
+                    else:
+                        if not isinstance(text, str) or not text:
+                            continue
+                        self._playback_one(
+                            text,
+                            stream,
+                            context if isinstance(context, str) else "speech",
+                            voice if isinstance(voice, str) else None,
+                            cast(CharacterTTSPostprocessingConfig | None, postprocessing if isinstance(postprocessing, dict) else None),
+                            cast(list[CharacterTTSPostprocessingConfig | None] | None, postprocessing_layers if isinstance(postprocessing_layers, list) else None),
+                            voice_settings_override=voice_settings if isinstance(voice_settings, dict) else None,
+                        )
+                    has_more = (
+                        not self.is_aborted
+                        and not self._shutdown.is_set()
+                        and not self.read_queue.empty()
+                        and callable(getattr(stream, "flush", None))
+                        and isinstance(stream, PCMOutput)
+                    )
+                    if has_more:
+                        stream.flush()
+                        keep_open = True
+                    else:
+                        stream.finish()
+                except Exception as e:
+                    with self._queue_cond:
+                        if not self.is_aborted and not self._shutdown.is_set():
+                            self.read_queue.put(item)
+                            requeued = True
+                        self._queue_cond.notify_all()
+                    raise e
+                finally:
+                    try:
+                        if not keep_open:
+                            stream.close()
+                    finally:
+                        with self._queue_cond:
+                            self._is_playing = False
+                            self._queue_cond.notify_all()
+                        if isinstance(line, TTSLine) and not requeued:
+                            line.mark_completed()
+                        if callable(on_complete):
+                            try:
+                                on_complete()
+                            except Exception as callback_error:
+                                log('warn', 'TTS on_complete callback failed', callback_error)
+                        self._notify_state_change()
+        finally:
+            stream.close()
+            if self._active_stream is stream:
+                self._active_stream = None
+
+    def _notify_state_change(self) -> None:
+        cb = self._on_state_change
+        if callable(cb):
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _postprocessing_is_noop(self, config: CharacterTTSPostprocessingConfig | None) -> bool:
+        if not config:
+            return True
+        if not math.isclose(float(config.get("volume", 1.0)), 1.0, abs_tol=1e-6):
+            return False
+        effects = config.get("effects")
+        if not isinstance(effects, dict):
+            return True
+        return not any(isinstance(cfg, dict) and bool(cfg.get("enabled")) for cfg in effects.values())
 
     @observe()
     def _playback_one(
@@ -326,17 +381,30 @@ class TTS:
             "time_to_first_byte_ms": None,
         }
         audio_stream = self._stream_audio(text, voice_override, stream_metrics, voice_settings_override)
-        if postprocessing:
+        gain_fused = False
+        if postprocessing and not self._postprocessing_is_noop(postprocessing):
+            if not math.isclose(self.output_volume_multiplier, 1.0, abs_tol=1e-6):
+                postprocessing = dict(postprocessing)
+                postprocessing["volume"] = float(postprocessing.get("volume", 1.0)) * self.output_volume_multiplier
+                gain_fused = True
             audio_stream = self._postprocess_audio(audio_stream, postprocessing)
 
-        for chunk in audio_stream:
-            total_audio_bytes += len(chunk)
-            if first_byte_time is None:
-                first_byte_time = time()
-                log('debug', f'Response time TTS', first_byte_time - start_time)
-            if self.is_aborted:
-                break
-            stream.write(self._apply_output_gain_pcm16(chunk))
+        try:
+            for chunk in audio_stream:
+                total_audio_bytes += len(chunk)
+                if first_byte_time is None:
+                    first_byte_time = time()
+                    log('debug', f'Response time TTS', first_byte_time - start_time)
+                if self.is_aborted:
+                    break
+                stream.write(chunk if gain_fused else self._apply_output_gain_pcm16(chunk))
+        finally:
+            close_gen = getattr(audio_stream, "close", None)
+            if callable(close_gen):
+                try:
+                    close_gen()
+                except Exception:
+                    pass
 
         output_audio_duration_ms = 0.0
         if total_audio_bytes > 0:
@@ -362,10 +430,16 @@ class TTS:
         self._lp_state = LowpassState()
         self._hp_state = HighpassState()
         self._chorus_state = ChorusState(buffer=np.zeros(int(24_000 * 0.1), dtype=np.float32))
-        self._reverb_state = ReverbState(
-            impulse_response=np.zeros(0, dtype=np.float32),
-            overlap=np.zeros(0, dtype=np.float32),
-        )
+        state = self._reverb_state
+        if state.ir_fft is not None and state.impulse_response.size > 0:
+            state.overlap = np.zeros(max(0, state.impulse_response.shape[0] - 1), dtype=np.float32)
+            state.hp_y_prev = 0.0
+            state.hp_x_prev = 0.0
+        else:
+            self._reverb_state = ReverbState(
+                impulse_response=np.zeros(0, dtype=np.float32),
+                overlap=np.zeros(0, dtype=np.float32),
+            )
         self._glitch_state = GlitchState(history=deque(maxlen=64))
 
 
@@ -722,7 +796,10 @@ class TTS:
 
         target_length = max(1, int(round(audio_array.shape[0] * time_stretch)))
         if transformed.shape[0] != target_length:
-            transformed = self._resample_to_length(transformed, target_length)
+            if abs(transformed.shape[0] - target_length) <= 8:
+                transformed = self._fit_resampled_audio_length(transformed, target_length)
+            else:
+                transformed = self._resample_to_length(transformed, target_length)
 
         return transformed.astype(np.float32, copy=False)
 
@@ -755,7 +832,7 @@ class TTS:
             resampled = samplerate.resample(
                 audio_array.astype(np.float32, copy=False),
                 target_length / audio_array.shape[0],
-                'sinc_best',
+                'sinc_medium',
             ).astype(np.float32, copy=False)
             return self._fit_resampled_audio_length(resampled, target_length)
         except Exception as error:
@@ -849,21 +926,46 @@ class TTS:
         b: float,
         y_prev: float,
     ) -> tuple[NDArray[np.float32], float]:
-        if audio_array.size == 0:
+        n = audio_array.size
+        if n == 0:
             return audio_array, y_prev
 
-        # The closed-form version was numerically unstable for long audio blocks
-        # when `a` approached 1.0, which caused the filters to collapse into clicks.
-        output = np.empty_like(audio_array, dtype=np.float32)
-        previous = float(y_prev)
         coefficient_a = float(a)
         coefficient_b = float(b)
+        previous = float(y_prev)
 
-        for index, sample in enumerate(audio_array):
-            previous = coefficient_a * previous + coefficient_b * float(sample)
-            output[index] = previous
+        if coefficient_a == 0.0:
+            out = (audio_array.astype(np.float64, copy=False) * coefficient_b).astype(np.float32)
+            return out, float(out[-1])
 
-        return output, previous
+        abs_a = abs(coefficient_a)
+        x64 = audio_array.astype(np.float64, copy=False)
+
+        # For small |a|, exact FIR truncation via C-level np.convolve has <1e-9 error.
+        if abs_a < 0.85:
+            k_len = min(n, max(1, int(math.ceil(math.log(1e-9) / math.log(abs_a)))))
+            powers = coefficient_a ** np.arange(k_len, dtype=np.float64)
+            out64 = np.convolve(x64, coefficient_b * powers, mode='full')[:n]
+            if previous != 0.0:
+                out64[:k_len] += (previous * coefficient_a) * powers
+            return out64.astype(np.float32), float(out64[-1])
+
+        # Bounded short-block float64 recurrence: choose block so |a|^block >= 0.25,
+        # guaranteeing condition number <= 4 and exact float32 output without clicks.
+        block = min(64, max(8, int(math.log(0.25) / math.log(abs_a))))
+        p = coefficient_a ** np.arange(block, dtype=np.float64)
+        p_next = p * coefficient_a
+        inv_p = 1.0 / p
+        out64 = np.empty(n, dtype=np.float64)
+        for start in range(0, n, block):
+            end = min(start + block, n)
+            m = end - start
+            scaled = x64[start:end] * (coefficient_b * inv_p[:m])
+            y = p_next[:m] * previous + p[:m] * np.cumsum(scaled)
+            out64[start:end] = y
+            previous = float(y[-1])
+
+        return out64.astype(np.float32), previous
 
     def _apply_one_pole_lowpass_state(
         self,
@@ -946,6 +1048,24 @@ class TTS:
             impulse_response /= peak / 0.6
         return impulse_response
 
+    def _get_cached_reverb_ir(
+        self,
+        sample_rate: int,
+        tail_seconds: float,
+        fft_size: int,
+    ) -> tuple[NDArray[np.float32], NDArray[np.complex128]]:
+        key = (sample_rate, round(tail_seconds, 6), fft_size)
+        cached = self._reverb_ir_cache.get(key)
+        if cached is not None:
+            return cached
+        impulse_response = self._build_reverb_impulse_response(sample_rate, tail_seconds)
+        padded_ir = np.pad(impulse_response, (0, fft_size - impulse_response.shape[0]))
+        ir_fft = np.fft.rfft(padded_ir).astype(np.complex128, copy=False)
+        if len(self._reverb_ir_cache) >= 16:
+            self._reverb_ir_cache.clear()
+        self._reverb_ir_cache[key] = (impulse_response, ir_fft)
+        return impulse_response, ir_fft
+
     def _ensure_reverb_state(
         self,
         chunk_length: int,
@@ -954,26 +1074,40 @@ class TTS:
         sample_rate: int,
     ) -> None:
         state = self._reverb_state
-        if (
-            state.chunk_length == chunk_length
-            and math.isclose(state.mix, mix, rel_tol=1e-6, abs_tol=1e-6)
+        tail_clamped = min(1.5, max(0.02, tail_seconds))
+        tail_samples = max(1, int(round(tail_clamped * sample_rate)))
+        required_fft_len = max(chunk_length, 2048) + tail_samples - 1
+        same_tail = (
+            state.ir_fft is not None
+            and state.impulse_response.size == tail_samples
             and math.isclose(state.tail, tail_seconds, rel_tol=1e-6, abs_tol=1e-6)
-            and state.ir_fft is not None
-            and state.impulse_response.size > 0
-        ):
+        )
+        if same_tail and (chunk_length + tail_samples - 1) <= state.fft_size:
+            state.mix = mix
+            if state.chunk_length <= 0:
+                state.chunk_length = chunk_length
             return
 
-        impulse_response = self._build_reverb_impulse_response(sample_rate, tail_seconds)
-        fft_size = 1 << int(math.ceil(math.log2(chunk_length + impulse_response.shape[0] - 1)))
-        padded_ir = np.pad(impulse_response, (0, fft_size - impulse_response.shape[0]))
+        fft_size = 1 << int(math.ceil(math.log2(max(2, required_fft_len))))
+        impulse_response, ir_fft = self._get_cached_reverb_ir(sample_rate, tail_seconds, fft_size)
+        if same_tail and state.overlap.size == max(0, impulse_response.shape[0] - 1):
+            overlap = state.overlap
+            hp_y_prev = state.hp_y_prev
+            hp_x_prev = state.hp_x_prev
+        else:
+            overlap = np.zeros(max(0, impulse_response.shape[0] - 1), dtype=np.float32)
+            hp_y_prev = 0.0
+            hp_x_prev = 0.0
         self._reverb_state = ReverbState(
             impulse_response=impulse_response,
-            overlap=np.zeros(max(0, impulse_response.shape[0] - 1), dtype=np.float32),
-            ir_fft=np.fft.rfft(padded_ir).astype(np.complex128, copy=False),
+            overlap=overlap,
+            ir_fft=ir_fft,
             fft_size=fft_size,
-            chunk_length=chunk_length,
+            chunk_length=max(chunk_length, state.chunk_length if same_tail else 0),
             mix=mix,
             tail=tail_seconds,
+            hp_y_prev=hp_y_prev,
+            hp_x_prev=hp_x_prev,
         )
 
     def _apply_reverb_chunk(
@@ -1249,41 +1383,60 @@ class TTS:
                     for extra in apply_glitch(shifted_chunk, glitch_config):
                         yield extra
 
+        volume = float(config.get('volume', 1.0))
+        volume_active = not math.isclose(volume, 1.0, abs_tol=1e-6)
+        distortion_config = effects.get('distortion', {})
+        distortion_active = isinstance(distortion_config, dict) and bool(distortion_config.get('enabled'))
+        lowpass_config = effects.get('lowpass', {})
+        lowpass_active = isinstance(lowpass_config, dict) and bool(lowpass_config.get('enabled'))
+        lowpass_cutoff = float(lowpass_config.get('cutoff', 5000.0)) if lowpass_active else 5000.0
+        highpass_config = effects.get('highpass', {})
+        highpass_active = isinstance(highpass_config, dict) and bool(highpass_config.get('enabled'))
+        highpass_cutoff = float(highpass_config.get('cutoff', 120.0)) if highpass_active else 120.0
+        chorus_config = effects.get('chorus', {})
+        chorus_active = isinstance(chorus_config, dict) and bool(chorus_config.get('enabled'))
+        reverb_config = effects.get('reverb', {})
+        reverb_active = isinstance(reverb_config, dict) and bool(reverb_config.get('enabled'))
+
+        if not (
+            volume_active
+            or distortion_active
+            or lowpass_active
+            or highpass_active
+            or chorus_active
+            or reverb_active
+            or glitch_enabled
+        ):
+            for chunk in gen:
+                if chunk:
+                    yield chunk
+            return
+
         for chunk in gen:
             if not chunk:
                 continue
 
             audio_array = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
-            audio_array *= float(config.get('volume', 1.0))
+            if volume_active:
+                audio_array *= volume
 
-            distortion_config = effects.get('distortion', {})
-            if isinstance(distortion_config, dict):
+            if distortion_active:
                 audio_array = apply_distortion(audio_array, distortion_config)
 
-            lowpass_config = effects.get('lowpass', {})
-            if isinstance(lowpass_config, dict) and lowpass_config.get('enabled'):
-                audio_array = one_pole_lowpass(
-                    audio_array,
-                    float(lowpass_config.get('cutoff', 5000.0)),
-                )
+            if lowpass_active:
+                audio_array = one_pole_lowpass(audio_array, lowpass_cutoff)
 
-            highpass_config = effects.get('highpass', {})
-            if isinstance(highpass_config, dict) and highpass_config.get('enabled'):
-                audio_array = one_pole_highpass(
-                    audio_array,
-                    float(highpass_config.get('cutoff', 120.0)),
-                )
+            if highpass_active:
+                audio_array = one_pole_highpass(audio_array, highpass_cutoff)
 
-            chorus_config = effects.get('chorus', {})
-            if isinstance(chorus_config, dict):
+            if chorus_active:
                 audio_array = apply_chorus(audio_array, chorus_config)
 
-            reverb_config = effects.get('reverb', {})
-            if isinstance(reverb_config, dict):
+            if reverb_active:
                 audio_array = self._apply_reverb_chunk(audio_array, reverb_config, sample_rate)
 
-            audio_array = np.clip(audio_array, -1.0, 1.0)
-            processed_chunk = (audio_array * 32768).astype(np.int16).tobytes()
+            np.clip(audio_array, -1.0, 1.0, out=audio_array)
+            processed_chunk = (audio_array * 32767.0).astype(np.int16).tobytes()
 
             if glitch_enabled:
                 if base_glitch_detune_bytes_remaining <= 0:
@@ -1301,16 +1454,12 @@ class TTS:
 
             yield processed_chunk
 
-            if isinstance(glitch_config, dict):
-                for extra in apply_glitch(processed_chunk, glitch_config):
-                    yield extra
-
         if glitch_enabled:
             yield from flush_base_glitch_chunks()
 
         for reverb_tail_chunk in self._flush_reverb_tail():
-            reverb_tail_chunk = np.clip(reverb_tail_chunk, -1.0, 1.0)
-            processed_chunk = (reverb_tail_chunk * 32768).astype(np.int16).tobytes()
+            np.clip(reverb_tail_chunk, -1.0, 1.0, out=reverb_tail_chunk)
+            processed_chunk = (reverb_tail_chunk * 32767.0).astype(np.int16).tobytes()
 
             if glitch_enabled:
                 if base_glitch_detune_bytes_remaining <= 0:
@@ -1345,7 +1494,7 @@ class TTS:
         drop_if: Callable[[], bool] | None = None,
     ) -> TTSLine:
         line = TTSLine()
-        with self._queue_lock:
+        with self._queue_cond:
             if self._shutdown.is_set():
                 line.mark_completed()
                 return line
@@ -1363,6 +1512,7 @@ class TTS:
                     "line": line,
                 },
             )
+            self._queue_cond.notify_all()
         return line
 
     def play_audio_file(
@@ -1373,7 +1523,7 @@ class TTS:
         on_complete: Callable[[], None] | None = None,
         drop_if: Callable[[], bool] | None = None,
     ):
-        with self._queue_lock:
+        with self._queue_cond:
             if self._shutdown.is_set():
                 return
             self.read_queue.put(
@@ -1387,6 +1537,7 @@ class TTS:
                     "drop_if": drop_if,
                 },
             )
+            self._queue_cond.notify_all()
 
     def set_postprocessing_config(
         self,
@@ -1397,7 +1548,7 @@ class TTS:
         )
 
     def abort(self):
-        with self._queue_lock:
+        with self._queue_cond:
             self.is_aborted = True
             while True:
                 try:
@@ -1407,6 +1558,19 @@ class TTS:
                 line = item.get("line")
                 if isinstance(line, TTSLine):
                     line.mark_completed()
+            self._queue_cond.notify_all()
+        stream = self._active_stream
+        if stream is not None and callable(getattr(stream, "notify_abort", None)):
+            try:
+                stream.notify_abort()
+            except Exception:
+                pass
+        cancel_fn = getattr(self.tts_model, "cancel", None) if self.tts_model is not None else None
+        if callable(cancel_fn):
+            try:
+                cancel_fn()
+            except Exception:
+                pass
 
     def get_is_playing(self):
         return self._is_playing or not self.read_queue.empty()
@@ -1416,12 +1580,15 @@ class TTS:
 
     @observe()
     def wait_for_completion(self):
-        while self.get_is_playing():
-            sleep(0.2)
+        with self._queue_cond:
+            while self.get_is_playing() and not self._shutdown.is_set():
+                self._queue_cond.wait(timeout=0.2)
 
     def quit(self):
         self._shutdown.set()
         self.abort()
+        with self._queue_cond:
+            self._queue_cond.notify_all()
         if threading.current_thread() is not self._thread:
             self._thread.join(timeout=2)
         if self._thread.is_alive():

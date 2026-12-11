@@ -378,6 +378,18 @@ class Chat:
         log("debug", "Plugin helper is ready...")
 
         self.previous_states = {}
+        self._wake_event = threading.Event()
+        self.event_manager._on_incoming = self._wake_event.set
+        self.tts._on_state_change = self._wake_event.set
+
+        def _on_stt_voice_start() -> None:
+            if self.tts.get_is_playing():
+                log("debug", "interrupting TTS (immediate barge-in)")
+                self.tts.abort()
+            self._wake_event.set()
+
+        self.stt.on_voice_start = _on_stt_voice_start
+        self.stt.on_result = self._wake_event.set
 
     def emit_runtime_state(self):
         _, projected_states = self.event_manager.get_current_state()
@@ -395,7 +407,10 @@ class Chat:
                         "states": {key: value},
                     }
                 )
-        self.previous_states = copy.deepcopy(projected_states)
+                self.previous_states[key] = copy.deepcopy(value)
+        for stale_key in list(self.previous_states.keys()):
+            if stale_key not in projected_states:
+                del self.previous_states[stale_key]
         send_message(
             {
                 "type": "event",
@@ -752,6 +767,7 @@ class Chat:
         ]
         if mode == "push_to_talk" and ptt_keys:
             log("info", f"Setting push-to-talk hotkeys {ptt_keys}.")
+            self.stt.enable_ptt_preroll()
             self.controller_manager.register_hotkey(
                 ptt_keys,
                 lambda _: self.stt.listen_once_start(),
@@ -892,8 +908,9 @@ class Chat:
                     _events, projected_states = self.event_manager.get_current_state()
                     self.assistant.reply(projected_states)
 
-                # Infinite loops are bad for processors, must sleep.
-                sleep(0.1)
+                # Wait for STT/TTS/EventManager wakeup or fallback 100ms poll for status/journal queues.
+                self._wake_event.wait(timeout=0.1)
+                self._wake_event.clear()
             except KeyboardInterrupt:
                 break
             except Exception as e:

@@ -921,6 +921,7 @@ class Assistant:
             if tool_list and user_input and not tool_uses and self.config["use_action_cache_var"]:
                 predicted_actions = self.action_manager.predict_action(user_input[-1], tool_list)
                 
+            streamed_lines: list[Any] = []
             if predicted_actions:
                 #log('info', 'predicted_actions', predicted_actions)
                 response_text = None
@@ -935,10 +936,56 @@ class Assistant:
                 start_time = time()
                     
                 try:
-                    response_text, response_actions, model_usage = self.llmModel.generate(
-                        messages=prompt,
-                        tools=tool_list,  # pyright: ignore[reportArgumentType]
+                    # Use sentence-pipelined streaming when backed by a real OpenAILLMModel with no tool ambiguity
+                    generate_stream = getattr(self.llmModel, "generate_stream", None)
+                    can_stream = (
+                        callable(generate_stream)
+                        and type(self.llmModel).__name__ == "OpenAILLMModel"
+                        and not tool_list
                     )
+                    if can_stream:
+                        tts_layers = self._get_tts_postprocessing_layers(projected_states)
+                        sentence_buf: list[str] = []
+
+                        def _flush_sentence(chunk_text: str) -> None:
+                            cleaned = chunk_text.strip()
+                            if cleaned:
+                                streamed_lines.append(
+                                    self.tts.say(
+                                        cleaned,
+                                        context="assistant",
+                                        postprocessing_layers=tts_layers,
+                                    )
+                                )
+
+                        def _on_delta(delta: str) -> None:
+                            sentence_buf.append(delta)
+                            joined = "".join(sentence_buf)
+                            # Split at sentence boundaries (. ! ? followed by whitespace)
+                            split_idx = -1
+                            for idx in range(len(joined) - 1):
+                                if joined[idx] in ".!?" and joined[idx + 1].isspace():
+                                    split_idx = idx + 1
+                            if split_idx > 0:
+                                _flush_sentence(joined[:split_idx])
+                                sentence_buf.clear()
+                                tail = joined[split_idx:]
+                                if tail:
+                                    sentence_buf.append(tail)
+
+                        response_text, response_actions, model_usage = generate_stream(
+                            messages=prompt,
+                            tools=tool_list,
+                            on_text_delta=_on_delta,
+                        )
+                        if sentence_buf and not response_actions:
+                            _flush_sentence("".join(sentence_buf))
+                            sentence_buf.clear()
+                    else:
+                        response_text, response_actions, model_usage = self.llmModel.generate(
+                            messages=prompt,
+                            tools=tool_list,  # pyright: ignore[reportArgumentType]
+                        )
 
                     log_llm_usage("assistant", model_usage=model_usage, prompt_usage=prompt_usage, llm_model=self.llmModel)
 
@@ -951,16 +998,23 @@ class Assistant:
                     return
 
             if response_text and not response_actions:
-                line = self.tts.say(
-                    response_text,
-                    context="assistant",
-                    postprocessing_layers=self._get_tts_postprocessing_layers(projected_states),
-                )
-                line.wait_for_speaking()
-                self.event_manager.add_assistant_speaking()
-                self.event_manager.add_conversation_event('assistant', response_text, reasons=reasons, processed_at=max_conversation_processed)
-                line.wait_for_completion()
-                self.event_manager.add_assistant_complete_event()
+                if streamed_lines:
+                    streamed_lines[0].wait_for_speaking()
+                    self.event_manager.add_assistant_speaking()
+                    self.event_manager.add_conversation_event('assistant', response_text, reasons=reasons, processed_at=max_conversation_processed)
+                    streamed_lines[-1].wait_for_completion()
+                    self.event_manager.add_assistant_complete_event()
+                else:
+                    line = self.tts.say(
+                        response_text,
+                        context="assistant",
+                        postprocessing_layers=self._get_tts_postprocessing_layers(projected_states),
+                    )
+                    line.wait_for_speaking()
+                    self.event_manager.add_assistant_speaking()
+                    self.event_manager.add_conversation_event('assistant', response_text, reasons=reasons, processed_at=max_conversation_processed)
+                    line.wait_for_completion()
+                    self.event_manager.add_assistant_complete_event()
 
             if response_actions:
                 # A toggle may have changed while the model request was in flight.
@@ -978,7 +1032,12 @@ class Assistant:
 
                 if not predicted_actions and self.config["use_action_cache_var"] and tool_list:
                     if len(response_actions) == 1 and len(user_input):
-                        self.verify_action(user_input[-1], response_actions[0], prompt, tool_list)
+                        Thread(
+                            target=self.verify_action,
+                            args=(user_input[-1], response_actions[0], list(prompt), list(tool_list)),
+                            name="verify-action",
+                            daemon=True,
+                        ).start()
                     
         except Exception as e:
             log("debug", "LLM error during reply:", e, traceback.format_exc())

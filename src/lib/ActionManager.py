@@ -17,16 +17,22 @@ ProjectedStates = dict[str, BaseModel]
 
 
 class ActionManager:
+    _cache_generation: int = 0
+
     @staticmethod
     def clear_action_cache():
         """clear action cache"""
         action_cache: KeyValueStore = KeyValueStore("action_cache")
         action_cache.delete_all()
+        ActionManager._cache_generation += 1
     
     def __init__(self):
         self.actions: dict[str, dict[str, Any]] = {}
         self.action_cache = KeyValueStore("action_cache")
         self.allowed_actions: dict[str, bool] = {}
+        self._tool_json_cache: dict[int, tuple[dict, str]] = {}
+        self._cache_mem: dict[str, Any] | None = None
+        self._cache_mem_gen: int = -1
 
     def set_allowed_actions(self, allowed_actions: dict[str, bool] | None):
         """Set enabled states by permission key. Missing keys are disabled."""
@@ -186,24 +192,43 @@ class ActionManager:
         user_input = ''.join(e for e in user_input if e.isalnum())
         return user_input
 
+    def _ensure_cache_mem(self) -> dict[str, Any]:
+        if self._cache_mem is None or self._cache_mem_gen != ActionManager._cache_generation:
+            self._cache_mem = self.action_cache.get_all()
+            self._cache_mem_gen = ActionManager._cache_generation
+        return self._cache_mem
+
+    def _tool_json(self, tool: dict) -> str:
+        cached = self._tool_json_cache.get(id(tool))
+        if cached is not None and cached[0] is tool:
+            return cached[1]
+        serialized = json.dumps(tool)
+        if len(self._tool_json_cache) > 256:
+            self._tool_json_cache.clear()
+        self._tool_json_cache[id(tool)] = (tool, serialized)
+        return serialized
+
     def hash_action_input(self, user_input: str, tool: dict) -> str:
         """
             hash user input
         """
-        user_input = self.clean_user_input(user_input)
-        return md5(json.dumps([user_input, tool]).encode()).hexdigest()
+        cleaned = self.clean_user_input(user_input)
+        payload = f"[{json.dumps(cleaned)}, {self._tool_json(tool)}]"
+        return md5(payload.encode()).hexdigest()
 
     def predict_action(self, user_input: str, tool_list) -> list[ChatCompletionMessageFunctionToolCall] | None:
         """
             predict action based on user input and available tools
         """
-        # get the hash for user input with each tool
-        input_hashes = [self.hash_action_input(user_input, tool) for tool in tool_list]
-        # check if any of the input hashes match the predicted actions
-        for input_hash in input_hashes:
-            prediction = self.action_cache.get(input_hash)
+        cache_mem = self._ensure_cache_mem()
+        if not cache_mem:
+            return None
+        cleaned = self.clean_user_input(user_input)
+        cleaned_json = json.dumps(cleaned)
+        for tool in tool_list:
+            input_hash = md5(f"[{cleaned_json}, {self._tool_json(tool)}]".encode()).hexdigest()
+            prediction = cache_mem.get(input_hash)
             if prediction is not None and prediction.get("status") == "confirmed":
-                # if prediction is confirmed, return the tool call
                 new_id = str(random.randint(100000, 999999))
                 tool_call = ChatCompletionMessageFunctionToolCall(
                     type="function",
@@ -229,21 +254,21 @@ class ActionManager:
             log("debug", "Cache: No tool found for action suggestion")
             return
         
-        # check if action is already in cache
+        cache_mem = self._ensure_cache_mem()
         input_hash = self.hash_action_input(user_input, tool)
-        if self.action_cache.get(input_hash) is not None:
-            #log("debug", "Cache: Action already in cache")
+        if cache_mem.get(input_hash) is not None:
             return
         
-        # add action to cache
-        self.action_cache.set(input_hash, {
+        entry = {
             "status": "pending",
             "input": user_input,
             "function": {
                 "name": action.function.name,
                 "arguments": action.function.arguments
             }
-        })
+        }
+        self.action_cache.set(input_hash, entry)
+        cache_mem[input_hash] = entry
         log("info", f"Cache: Action {action.function.name} suggested for cache with hash {input_hash}")
     
     def confirm_action_in_cache(self, user_input: str, action: ChatCompletionMessageFunctionToolCall, tool_list):
@@ -260,9 +285,9 @@ class ActionManager:
             log("debug", "Cache: No tool found for action confirmation")
             return
         
-        # check if action is already in cache
+        cache_mem = self._ensure_cache_mem()
         input_hash = self.hash_action_input(user_input, tool)
-        suggested_action = self.action_cache.get(input_hash)
+        suggested_action = cache_mem.get(input_hash)
         if suggested_action is None:
             log("debug", "Cache: Action not in cache, cannot confirm")
             return
@@ -270,38 +295,41 @@ class ActionManager:
         if suggested_action.get("function") != action.function.model_dump():
             log("debug", "Cache: Suggested action function does not match")
             self.action_cache.delete(input_hash)
+            cache_mem.pop(input_hash, None)
             log("debug", "Cache: Deleted action from cache due to mismatch")
             return
 
-        # update action in cache
-        self.action_cache.set(input_hash, {
+        entry = {
             "status": "confirmed",
             "input": user_input,
             "function": {
                 "name": action.function.name,
                 "arguments": action.function.arguments
             }
-        })
+        }
+        self.action_cache.set(input_hash, entry)
+        cache_mem[input_hash] = entry
         log("info", f"Cache: Action {action.function.name} confirmed in cache with hash {input_hash}")
 
     def prefill_action_in_cache(self, user_input: str, action: ChatCompletionMessageFunctionToolCall, tool):
         """
             prefill action cache with user input and action
         """
+        cache_mem = self._ensure_cache_mem()
         input_hash = self.hash_action_input(user_input, tool)
-        if self.action_cache.get(input_hash) is not None:
-            #log("debug", "Cache: Action already in cache, skipping prefill")
+        if cache_mem.get(input_hash) is not None:
             return
         
-        # add action to cache
-        self.action_cache.set(input_hash, {
+        entry = {
             "status": "confirmed",
             "input": user_input,
             "function": {
                 "name": action.function.name,
                 "arguments": action.function.arguments
             }
-        })
+        }
+        self.action_cache.set(input_hash, entry)
+        cache_mem[input_hash] = entry
         log("info", f"Cache: Action {action.function.name} prefilled in cache with hash {input_hash}")
 
     def has_action_in_cache(self, user_input: str, action: ChatCompletionMessageFunctionToolCall, tool_list) -> Literal["suggested", "confirmed", False]:
@@ -318,8 +346,10 @@ class ActionManager:
             log("debug", "Cache: No tool found for action suggestion")
             return False
 
+        cache_mem = self._ensure_cache_mem()
         input_hash = self.hash_action_input(user_input, tool)
-        if self.action_cache.get(input_hash) is not None:
-            return self.action_cache.get(input_hash).get("status")
+        cached = cache_mem.get(input_hash)
+        if cached is not None:
+            return cached.get("status")
         log("debug", "Cache: No suggested action found in cache")
         return False
